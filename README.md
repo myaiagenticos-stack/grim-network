@@ -36,6 +36,10 @@ GRIM never bundles or downloads Nmap (NPSL license). You install Nmap; GRIM cont
 
 ## 📦 Install
 
+⬇️ **Prebuilt binary:** [Download grimnet (Linux x86_64) from Releases](https://github.com/myaiagenticos-stack/grim-network/releases/latest) — verify with `SHA256SUMS.txt`, then `chmod +x grimnet && ./grimnet self-test`.
+
+Or build from source:
+
 ```bash
 # 1. Install Nmap (Zorin / Ubuntu / Debian)
 sudo apt install nmap
