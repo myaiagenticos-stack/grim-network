@@ -140,3 +140,14 @@ Nmap is a separate project under its own license (NPSL); GRIM does not bundle it
 *Security · Systems · Intelligence · Automation* 💀
 
 </div>
+
+## Live proof on your machine
+
+```bash
+chmod +x scripts/live-proof.sh && ./scripts/live-proof.sh
+```
+
+One command checks the grimnet binary, real installed Nmap, self-test,
+ecosystem/NSE count, a real CLI scan of 127.0.0.1 and a real MCP stdio
+`nmap_scan` call, then writes a PASS/FAIL report to
+`grimnet-live-proof.txt`.
