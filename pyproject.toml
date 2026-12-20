@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grim-network"
-version = "0.1.0"
+version = "0.2.0"
 description = "GRIM Network Intelligence Engine — hybrid, Linux-first, Nmap-compatible network discovery and security auditing platform (CLI + MCP)"
 readme = "README.md"
 requires-python = ">=3.10"
