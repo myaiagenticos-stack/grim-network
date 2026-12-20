@@ -6,13 +6,20 @@ MCP is an optional control layer for external AI agents.
 Exit codes (stable): 0 = ok, 2 = usage / policy refusal, 1 = runtime error.
 
 Honesty rules enforced here:
-- ``-sS`` (SYN scan) is NOT silently faked: it maps to a TCP connect scan
-  and prints a warning on stderr, because the native engine has no raw
-  SYN implementation. Use ``--engine nmap`` for a real SYN scan.
+- Raw scan types (``-sS/-sA/-sF/-sX/-sN/-sW/-sM/-sY/-sZ/-sO``) route to
+  ``grimnet.raw_engine`` and are NEVER silently downgraded to a connect
+  scan: missing module or missing raw-socket privilege (PermissionError)
+  is a loud exit-1 error naming the fix (root / CAP_NET_RAW).
+- ``-O`` routes to ``grimnet.fingerprint.os_fingerprint``; ``-sC`` /
+  ``--script`` route to ``grimnet.scripting`` (native script engine, not
+  Nmap's Lua NSE — labelled as such); ``--traceroute`` / ``ncat`` /
+  ``nping`` route to ``grimnet.nettools``. Missing optional modules are
+  reported as unavailable, never faked.
 - ``--engine nmap`` fails loudly when Nmap is not installed; it never
   silently falls back to the native engine.
 - ``modules`` / ``capabilities`` label every feature implemented /
-  partial / unsupported with its provenance (native vs nmap-adapter).
+  partial / unsupported with its provenance, adjusted at runtime for
+  optional modules that have not landed in this build.
 """
 
 from __future__ import annotations
@@ -20,9 +27,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import ipaddress
 import json
 import os
 import platform
+import random
 import socket
 import sys
 import threading
@@ -64,33 +73,55 @@ TIMING_TEMPLATES = {
 
 # Honest feature inventory: (module, provenance, status, notes).
 # status is one of: implemented / partial / unsupported.
+# Entries depending on optional v0.2 modules are downgraded at runtime by
+# _module_inventory() when that module is absent from this build.
 MODULE_INVENTORY = [
     ("host-discovery", "native", "implemented",
      "TCP-ping / ICMP-ping based discovery (-sn)"),
     ("tcp-connect-scan", "native", "implemented",
      "Async TCP connect scan (-sT), open/closed/filtered classification"),
-    ("tcp-syn-scan", "nmap-adapter", "partial",
-     "-sS maps to native connect scan with a warning; real SYN only via "
-     "--engine nmap with privileges"),
+    ("tcp-syn-scan", "native-raw", "implemented",
+     "-sS via grimnet.raw_engine; requires root/CAP_NET_RAW, "
+     "PermissionError is reported, never downgraded to connect scan"),
+    ("tcp-ack-scan", "native-raw", "implemented",
+     "-sA via raw_engine (firewall rule-set mapping)"),
+    ("tcp-fin-xmas-null-scan", "native-raw", "implemented",
+     "-sF/-sX/-sN via raw_engine"),
+    ("tcp-window-maimon-scan", "native-raw", "implemented",
+     "-sW/-sM via raw_engine"),
+    ("sctp-init-cookie-scan", "native-raw", "implemented",
+     "-sY/-sZ via raw_engine"),
+    ("ip-protocol-scan", "native-raw", "implemented",
+     "-sO via raw_engine (IP protocol numbers, not ports)"),
     ("udp-scan", "native", "implemented",
      "UDP probes (-sU/--udp); silence reported as open|filtered, never "
      "claimed open without a reply"),
     ("service-detection", "native", "partial",
-     "Banner grab + signature match (-sV); narrower than Nmap's "
+     "-sV banner grab + grimnet.fingerprint probe identification "
+     "(--version-intensity 0-9); narrower than Nmap's "
      "nmap-service-probes database"),
     ("os-detection", "native", "partial",
-     "TTL/banner heuristic guess (-O), labelled as a guess with low "
-     "confidence; real fingerprinting only via --engine nmap"),
+     "-O via grimnet.fingerprint.os_fingerprint (probe-based guess with "
+     "confidence); not Nmap's nmap-os-db fingerprint database"),
     ("ipv6", "native", "partial",
      "IPv6 targets supported by the native engine where the OS routes "
      "them; feature parity with IPv4 not yet fully verified"),
-    ("traceroute", "nmap-adapter", "partial",
-     "Only through the Nmap adapter when Nmap is installed"),
-    ("nse-scripting", "nmap-adapter", "partial",
-     "No native NSE engine; scripts run only via Nmap adapter and are "
-     "never auto-executed for remote agents"),
-    ("ncat", "none", "unsupported", "Not implemented"),
-    ("nping", "none", "unsupported", "Not implemented"),
+    ("traceroute", "native", "implemented",
+     "--traceroute / traceroute subcommand via grimnet.nettools "
+     "traceroute_native"),
+    ("scripting", "native", "partial",
+     "-sC/--script via grimnet.scripting native script engine; NOT "
+     "Nmap Lua NSE and does not run .nse files; scripts are never "
+     "auto-executed for remote agents"),
+    ("ncat", "native", "implemented",
+     "ncat subcommand via grimnet.nettools (connect/listen, TCP/UDP)"),
+    ("nping", "native", "implemented",
+     "nping subcommand via grimnet.nettools (tcp/udp/icmp/arp modes; "
+     "icmp/arp may require raw-socket privilege)"),
+    ("interfaces-routes", "native", "implemented",
+     "interfaces / routes subcommands via grimnet.nettools"),
+    ("reverse-dns", "native", "implemented",
+     "PTR lookup via grimnet.nettools.reverse_dns"),
     ("ndiff-compare", "native", "implemented",
      "compare command diffs two stored scan results"),
     ("output-json", "native", "implemented", "-oJ / --json"),
@@ -102,7 +133,8 @@ MODULE_INVENTORY = [
     ("job-store-sqlite", "native", "implemented",
      "Jobs, results and audit records in SQLite"),
     ("policy-engine", "native", "implemented",
-     "Scope validation; public targets require --authorized"),
+     "Scope validation; public targets require --authorized; "
+     "-iR random targets are private-range only unless --authorized"),
     ("mcp-stdio", "native", "implemented",
      "Optional MCP server over stdio for AI agents"),
     ("mcp-http", "native", "implemented",
@@ -112,6 +144,35 @@ MODULE_INVENTORY = [
      "Explicit adapter: argument arrays, no shell, XML parsed and "
      "normalised, provenance recorded"),
 ]
+
+# Inventory rows that depend on an optional module being present.
+_MODULE_DEPENDENCIES = {
+    "tcp-syn-scan": "raw_engine", "tcp-ack-scan": "raw_engine",
+    "tcp-fin-xmas-null-scan": "raw_engine",
+    "tcp-window-maimon-scan": "raw_engine",
+    "sctp-init-cookie-scan": "raw_engine",
+    "ip-protocol-scan": "raw_engine",
+    "traceroute": "nettools", "ncat": "nettools", "nping": "nettools",
+    "interfaces-routes": "nettools", "reverse-dns": "nettools",
+    "scripting": "scripting",
+}
+
+# CLI flag -> canonical raw scan type handed to raw_engine.raw_scan().
+RAW_SCAN_TYPES = {
+    "syn": ("-sS", ("syn", "sS", "tcp-syn", "SYN")),
+    "ack": ("-sA", ("ack", "sA", "tcp-ack", "ACK")),
+    "fin": ("-sF", ("fin", "sF", "tcp-fin", "FIN")),
+    "xmas": ("-sX", ("xmas", "sX", "tcp-xmas", "XMAS")),
+    "null": ("-sN", ("null", "sN", "tcp-null", "NULL")),
+    "window": ("-sW", ("window", "sW", "tcp-window", "WINDOW")),
+    "maimon": ("-sM", ("maimon", "sM", "tcp-maimon", "MAIMON")),
+    "sctp-init": ("-sY", ("sctp-init", "sY", "sctp_init", "SCTP-INIT")),
+    "sctp-cookie": ("-sZ", ("sctp-cookie", "sZ", "sctp_cookie",
+                            "SCTP-COOKIE", "cookie")),
+    "ip-protocol": ("-sO", ("ip-protocol", "sO", "ip_protocol",
+                            "protocol", "IP-PROTOCOL")),
+}
+
 
 MCP_TOOLS = [
     "get_capabilities", "get_module_inventory", "get_module_status",
@@ -383,7 +444,233 @@ def _diagnostics() -> dict:
             data["native_engine"] = extra
     except Exception as exc:
         data["native_engine"] = {"error": str(exc)}
+    data["raw_engine"] = _raw_capability()
+    for optional in ("fingerprint", "scripting", "nettools"):
+        module, error = _optional_module(optional)
+        data[optional] = ({"available": True} if module is not None
+                          else {"available": False, "error": error})
     return data
+
+
+# --------------------------------------------------------------------------
+# optional v0.2 modules (raw_engine / fingerprint / scripting / nettools)
+# Defensive: the CLI must keep running if one has not landed in this build;
+# features that need it report "unavailable" instead of faking results.
+# --------------------------------------------------------------------------
+
+def _optional_module(name: str):
+    """Return (module, error_str). Exactly one of the two is None."""
+    try:
+        import importlib
+        return importlib.import_module(f"grimnet.{name}"), None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _require_module(name: str, feature: str):
+    """Module or raise RuntimeError with a clear unavailable message."""
+    module, error = _optional_module(name)
+    if module is None:
+        raise RuntimeError(
+            f"{feature} unavailable in this build: grimnet.{name} "
+            f"could not be imported ({error}). No fallback was used.")
+    return module
+
+
+def _call_flex(func, positional=(), kwargs=None):
+    """Call func with positional args + only the kwargs it declares."""
+    kwargs = dict(kwargs or {})
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if params and not any(p.kind is inspect.Parameter.VAR_KEYWORD
+                          for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return _maybe_await(func(*positional, **kwargs))
+
+
+def _module_inventory() -> list:
+    """MODULE_INVENTORY with runtime downgrade for absent optional modules."""
+    availability = {}
+    rows = []
+    for name, provenance, status, notes in MODULE_INVENTORY:
+        dependency = _MODULE_DEPENDENCIES.get(name)
+        if dependency:
+            if dependency not in availability:
+                availability[dependency] = _optional_module(dependency)[0] \
+                    is not None
+            if not availability[dependency]:
+                status = "unsupported"
+                notes += (f" [grimnet.{dependency} not present in "
+                          "this build]")
+        rows.append({"name": name, "provenance": provenance,
+                     "status": status, "notes": notes})
+    return rows
+
+
+def _raw_capability() -> dict:
+    module, error = _optional_module("raw_engine")
+    if module is None:
+        return {"available": False, "error": error}
+    info = {"available": True}
+    scan_types = getattr(module, "SCAN_TYPES", None)
+    if scan_types is not None:
+        info["scan_types"] = (sorted(scan_types)
+                              if isinstance(scan_types, dict)
+                              else list(scan_types))
+    if hasattr(module, "capability"):
+        try:
+            capability = _maybe_await(module.capability())
+            if isinstance(capability, dict):
+                info.update(capability)
+                info.setdefault("available", True)
+            else:
+                info["capability"] = capability
+        except Exception as exc:
+            info["capability_error"] = str(exc)
+    return info
+
+
+def _resolve_scan_type(module, canonical: str) -> str:
+    """Map our canonical name onto raw_engine.SCAN_TYPES spelling."""
+    _flag, synonyms = RAW_SCAN_TYPES[canonical]
+    scan_types = getattr(module, "SCAN_TYPES", None)
+    if isinstance(scan_types, dict):
+        keys = list(scan_types)
+    elif scan_types:
+        keys = list(scan_types)
+    else:
+        return canonical
+    lowered = {str(k).lower(): k for k in keys}
+    for synonym in synonyms:
+        if synonym.lower() in lowered:
+            return lowered[synonym.lower()]
+    return canonical  # let raw_engine raise its own clear error
+
+
+def _normalise_port_entry(entry, protocol: str = "tcp") -> dict:
+    if isinstance(entry, dict):
+        normalised = dict(entry)
+    else:  # object-style entry
+        normalised = {key: getattr(entry, key) for key in
+                      ("port", "protocol", "state", "service", "product",
+                       "version", "banner", "latency_ms", "reason")
+                      if hasattr(entry, key)}
+    normalised["port"] = int(normalised.get("port", 0))
+    normalised.setdefault("protocol", protocol)
+    normalised.setdefault("state", "unknown")
+    normalised.setdefault("service", "")
+    normalised.setdefault("product", "")
+    normalised.setdefault("version", "")
+    normalised.setdefault("banner", "")
+    normalised.setdefault("latency_ms", None)
+    return normalised
+
+
+def _normalise_raw_result(raw, host: str, scan_type: str) -> dict:
+    """raw_scan() output -> one host dict in the normalised schema."""
+    protocol = {"sctp-init": "sctp", "sctp-cookie": "sctp",
+                "ip-protocol": "ip"}.get(scan_type, "tcp")
+    ports = []
+    hostname = ""
+    state = None
+    os_guess = None
+    if isinstance(raw, dict) and "hosts" in raw:  # full result dict
+        hosts = raw.get("hosts") or []
+        raw = hosts[0] if hosts else {}
+    if isinstance(raw, dict):
+        hostname = raw.get("hostname", "") or ""
+        state = raw.get("state")
+        os_guess = raw.get("os_guess")
+        entries = raw.get("ports", []) or []
+    elif isinstance(raw, (list, tuple)):
+        entries = list(raw)
+    else:
+        entries = []
+    for entry in entries:
+        ports.append(_normalise_port_entry(entry, protocol))
+    ports.sort(key=lambda item: item["port"])
+    if state is None:
+        # Any definitive answer (open/closed/unfiltered) proves the host
+        # responded; all-filtered proves nothing — say so honestly.
+        answered = {"open", "closed", "unfiltered", "open|filtered"}
+        state = ("up" if any(str(p["state"]).lower() in answered
+                             and str(p["state"]).lower() != "open|filtered"
+                             for p in ports) else "unknown")
+    return {"host": host, "hostname": hostname, "state": state,
+            "os_guess": os_guess, "ports": ports}
+
+
+def _parse_script_args(text):
+    """'user=admin,pass=secret' -> dict; bare tokens -> True values."""
+    parsed = {}
+    if not text:
+        return parsed
+    for chunk in str(text).split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" in chunk:
+            key, value = chunk.split("=", 1)
+            parsed[key.strip()] = value.strip()
+        else:
+            parsed[chunk] = True
+    return parsed
+
+
+def _reason_for(entry: dict) -> str:
+    if entry.get("reason"):
+        return str(entry["reason"])
+    state = str(entry.get("state", "")).lower()
+    protocol = str(entry.get("protocol", "tcp")).lower()
+    return {
+        "open": "response received" if protocol != "tcp"
+                else "connect() succeeded / SYN-ACK received",
+        "closed": "connection refused / RST received",
+        "filtered": "no response (filtered or dropped)",
+        "open|filtered": "no response; open and filtered are "
+                         "indistinguishable for this probe",
+        "unfiltered": "RST received (reachable, state undetermined)",
+    }.get(state, f"classified as {state or 'unknown'} by the engine")
+
+
+def _print_generic(value, as_json: bool = False) -> None:
+    """Print nettools/scripting return values of unknown shape."""
+    if isinstance(value, (bytes, bytearray)):
+        sys.stdout.write(bytes(value).decode("utf-8", "replace"))
+        if value and not bytes(value).endswith(b"\n"):
+            sys.stdout.write("\n")
+    elif isinstance(value, str):
+        print(value)
+    elif value is None:
+        print("(no output)")
+    elif isinstance(value, (list, tuple)) and value and \
+            all(isinstance(item, str) for item in value) and not as_json:
+        for item in value:
+            print(item)
+    else:
+        _print_json(value)
+
+
+def _check_public_host(host: str, authorized: bool, action: str) -> bool:
+    """Policy gate for one-off nettools targets. True = allowed."""
+    from grimnet import policy, scanner
+    try:
+        targets = scanner.parse_targets(host)
+    except ValueError as exc:
+        _eprint(f"error: invalid target: {exc}")
+        return False
+    verdict = policy.validate_scope(targets, authorized=authorized)
+    for warning in verdict.get("warnings", []) or []:
+        _eprint(f"warning: {warning}")
+    if not verdict.get("ok"):
+        for error in verdict.get("errors", []) or ["scope refused"]:
+            _eprint(f"error: {error}")
+        _eprint(f"hint: {action} against public targets requires "
+                "--authorized.")
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -424,13 +711,10 @@ def cmd_diagnostics(args) -> int:
 
 
 def cmd_modules(args) -> int:
-    modules = [
-        {"name": name, "provenance": provenance, "status": status,
-         "notes": notes}
-        for name, provenance, status, notes in MODULE_INVENTORY
-    ]
+    modules = _module_inventory()
     if args.json:
-        _print_json({"modules": modules, "nmap_adapter": _nmap_status()})
+        _print_json({"modules": modules, "nmap_adapter": _nmap_status(),
+                     "raw_engine": _raw_capability()})
         return EXIT_OK
     print(f"{'MODULE':<22} {'PROVENANCE':<14} {'STATUS':<12} NOTES")
     for mod in modules:
@@ -451,13 +735,12 @@ def cmd_capabilities(args) -> int:
         "interfaces": ["cli", "mcp-stdio", "mcp-http"],
         "engines": {
             "native": {"provenance": "native", "status": "implemented"},
+            "native-raw": {"provenance": "native-raw",
+                           "runtime": _raw_capability()},
             "nmap": {"provenance": "nmap-adapter",
                      "runtime": _nmap_status()},
         },
-        "modules": [
-            {"name": n, "provenance": p, "status": s, "notes": notes}
-            for n, p, s, notes in MODULE_INVENTORY
-        ],
+        "modules": _module_inventory(),
         "output_formats": ["normal", "json", "xml", "grepable"],
         "mcp_tools": MCP_TOOLS,
         "policy": {
@@ -844,6 +1127,37 @@ def cmd_mcp(args) -> int:
     return EXIT_OK
 
 
+def cmd_nmap(args) -> int:
+    """Full existing Nmap through GRIM: grimnet nmap TARGET -- -sS -sV -O"""
+    from .nmap_adapter import run_nmap_full
+    from .policy import validate_scope
+    from .scanner import parse_targets
+    try:
+        targets = parse_targets(args.target)
+        scope = validate_scope(targets, authorized=args.authorized)
+        if not scope["ok"]:
+            print("REFUSED:", "; ".join(scope["errors"])); return 2
+        result = run_nmap_full(scope["targets"], args.nmap_args)
+    except (ValueError, RuntimeError) as exc:
+        print(f"error: {exc}"); return 1
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+    else:
+        from .report import to_normal
+        print(to_normal(result))
+    return 0
+
+def cmd_ecosystem(args) -> int:
+    from .nmap_adapter import ecosystem
+    eco = ecosystem()
+    if args.json:
+        print(json.dumps(eco, indent=2, default=str))
+    else:
+        for k, v in eco.items():
+            print(k, v)
+    return 0
+
+
 def cmd_self_test(args) -> int:
     """Real end-to-end check: listen locally, scan it, assert open."""
     from grimnet import policy, scanner
@@ -1025,6 +1339,15 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--http", metavar="HOST:PORT",
                      help="serve Streamable HTTP instead of stdio; "
                           "requires GRIMNET_MCP_TOKEN in the environment")
+
+    cmd = add("nmap", cmd_nmap, "FULL existing Nmap via GRIM (allowlisted args after --)")
+    cmd.add_argument("target")
+    cmd.add_argument("--authorized", action="store_true")
+    cmd.add_argument("--json", action="store_true")
+    cmd.add_argument("nmap_args", nargs="*", help="Nmap options after --")
+
+    cmd = add("ecosystem", cmd_ecosystem, "Installed Nmap ecosystem status")
+    cmd.add_argument("--json", action="store_true")
 
     add("self-test", cmd_self_test,
         "End-to-end self-test against a local listener")
