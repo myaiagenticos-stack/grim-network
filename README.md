@@ -2,6 +2,17 @@
 
 # 💀 GRIM NETWORK INTELLIGENCE ENGINE
 
+> **v0.2.0 direction (Mirza): GRIM is the MCP/API control layer over your EXISTING installed Nmap — not a from-scratch reimplementation.** Full Nmap power (all scan types, -sV, -O, 600+ NSE scripts, timing, discovery) exposed to AI agents via MCP (28 tools) + API-key HTTP, with policy gate + allowlisted options (no shell, no file-write, no spoof/decoy options; dangerous script categories need admin env). Native scanner remains as no-Nmap fallback.
+>
+> ```bash
+> grimnet ecosystem                      # nmap/ncat/nping/ndiff + NSE count
+> grimnet nmap 192.168.1.0/24 -- -sS -sV -O --script default -T4
+> grimnet mcp                            # stdio MCP for agents
+> GRIMNET_MCP_TOKEN=secret grimnet mcp --http 127.0.0.1:8765
+> ```
+> MCP tool `nmap_scan {targets, args:[...]}` = complete Nmap for agents. Install Nmap yourself: `sudo apt install nmap` (Zorin/Ubuntu/Debian). GRIM never bundles Nmap (NPSL).
+
+
 ### Hybrid · Linux-First · Nmap-Compatible · CLI + MCP
 
 **Offensive Security | Reverse Engineering | Linux Internals | AI Agent Architecture**
