@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 SERVER_NAME = "grim-network"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 MODERN_VERSION = "2026-07-28"
 LEGACY_VERSIONS = ("2025-06-18", "2025-11-25", "2025-03-26")
 SUPPORTED_VERSIONS = [MODERN_VERSION, *LEGACY_VERSIONS]
@@ -50,13 +50,21 @@ def _schema(props: dict, required: list[str] | None = None) -> dict:
         s["required"] = required
     return s
 
+SCAN_TYPES = ["connect", "syn", "ack", "window", "maimon", "null", "fin",
+              "xmas", "udp", "ip-protocol", "sctp-init", "sctp-cookie",
+              "idle", "ftp-bounce"]
 _SCAN_PROPS = {
     "target": _STR, "targets": {"type": "array", "items": _STR},
     "ports": _STR, "profile": _STR,
-    "engine": {"type": "string", "enum": ["native", "nmap"]},
+    "engine": {"type": "string", "enum": ["native", "nmap", "raw"]},
+    "scan_type": {"type": "string", "enum": SCAN_TYPES},
+    "script": _STR, "version_intensity": {"type": "integer", "minimum": 0, "maximum": 9},
+    "traceroute": _BOOL,
     "udp": _BOOL, "service_detection": _BOOL, "os_guess": _BOOL,
     "timeout": {"type": "number"}, "authorized": _BOOL,
 }
+_TGT = {"target": _STR, "targets": {"type": "array", "items": _STR},
+        "authorized": _BOOL}
 
 TOOLS: list[dict] = [
     {"name": "get_capabilities", "description": "Engine capabilities, supported MCP versions, limits and policy.",
@@ -90,6 +98,44 @@ TOOLS: list[dict] = [
                             ["job_id"])},
     {"name": "get_audit_log", "description": "Recent audit records for MCP tool calls.",
      "inputSchema": _schema({"limit": _INT})},
+    {"name": "list_scripts", "description": "List NSE-style scripts (name, categories, description).",
+     "inputSchema": _schema({"category": _STR})},
+    {"name": "run_scripts", "description": "Run trusted scripts against target (policy-gated).",
+     "inputSchema": _schema({**_TGT, "script": _STR, "ports": _STR,
+                             "script_args": {"type": "object"}}, ["script"])},
+    {"name": "identify_service", "description": "Deep service/version identification on host:port.",
+     "inputSchema": _schema({**_TGT, "port": _INT, "ports": _STR,
+                             "version_intensity": {"type": "integer", "minimum": 0, "maximum": 9}})},
+    {"name": "os_fingerprint", "description": "OS fingerprinting for target (policy-gated).",
+     "inputSchema": _schema(dict(_TGT))},
+    {"name": "nping", "description": "Nping-style probes (count bounded, policy-gated).",
+     "inputSchema": _schema({**_TGT, "port": _INT, "count": _INT,
+                             "protocol": {"type": "string", "enum": ["tcp", "udp", "icmp"]}})},
+    {"name": "traceroute", "description": "Native traceroute to target (policy-gated).",
+     "inputSchema": _schema({**_TGT, "max_hops": _INT})},
+    {"name": "ncat_connect", "description": "Ncat-style bounded connect/send/receive (policy-gated, data <=4096 chars).",
+     "inputSchema": _schema({**_TGT, "port": _INT, "data": _STR,
+                             "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+                             "timeout": {"type": "number"}}, ["port"])},
+    {"name": "list_interfaces", "description": "Local network interfaces and addresses.",
+     "inputSchema": _schema({})},
+    {"name": "list_routes", "description": "Local routing table.",
+     "inputSchema": _schema({})},
+    {"name": "reverse_dns", "description": "Reverse DNS lookup for an IP/host.",
+     "inputSchema": _schema({**_TGT})},
+    {"name": "raw_scan", "description": "Raw packet scan (SYN/ACK/FIN/Xmas/NULL/etc; needs privileges, honest PermissionError).",
+     "inputSchema": _schema({**_TGT, "ports": _STR,
+                             "scan_type": {"type": "string", "enum": SCAN_TYPES},
+                             "timeout": {"type": "number"}})},
+    {"name": "nmap_scan", "description": "FULL existing Nmap via GRIM: any allowlisted Nmap options (all scan types -sS/-sU/-sA..., -sV, -O, --script categories, timing, discovery). Args list e.g. ['-sS','-sV','-O','--script','default']. Policy-gated, no shell/file/spoof options.",
+     "inputSchema": _schema({"targets": {"type": "array", "items": {"type": "string"}},
+                             "args": {"type": "array", "items": {"type": "string"}},
+                             "authorized": {"type": "boolean"},
+                             "timeout": {"type": "number"}}, ["targets"])},
+    {"name": "nmap_ecosystem", "description": "Installed Nmap ecosystem status: nmap/ncat/nping/ndiff/zenmap versions + NSE script count/categories.",
+     "inputSchema": _schema({})},
+    {"name": "list_nse_scripts", "description": "List/search installed NSE scripts by name substring.",
+     "inputSchema": _schema({"search": {"type": "string"}, "limit": {"type": "integer"}})},
 ]
 _TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -101,7 +147,29 @@ _MODULES = [
     {"name": "job-store", "origin": "native", "status": "implemented"},
     {"name": "nmap-adapter", "origin": "upstream-adapter", "status": "optional"},
     {"name": "mcp-server", "origin": "native", "status": "implemented"},
+    {"name": "raw-engine", "origin": "native", "status": "implemented", "module": "raw_engine"},
+    {"name": "fingerprint", "origin": "native", "status": "implemented", "module": "fingerprint"},
+    {"name": "scripting", "origin": "native", "status": "implemented", "module": "scripting"},
+    {"name": "nettools", "origin": "native", "status": "implemented", "module": "nettools"},
 ]
+
+# Agent roles: GRIMNET_AGENT_ROLE=readonly|scanner|admin (default scanner).
+_READONLY_DENIED = {"create_scan_job", "start_scan_job", "run_scripts",
+                    "ncat_connect", "raw_scan", "nmap_scan"}
+
+def _role() -> str:
+    r = os.environ.get("GRIMNET_AGENT_ROLE", "scanner").strip().lower()
+    return r if r in ("readonly", "scanner", "admin") else "readonly"
+
+def _module_status() -> list[dict]:
+    out = []
+    for m in _MODULES:
+        mod = m.get("module")
+        status = m["status"]
+        if mod and _sibling(mod) is None:
+            status = "unavailable"
+        out.append({**m, "status": status})
+    return out
 
 # --------------------------------------------------------------------------- #
 # Sibling access (lazy + signature-flexible; siblings are parallel-written)
@@ -131,6 +199,17 @@ def _call(fn, pool: dict, positional=()):
     if kw or not positional:
         return fn(**kw)
     return fn(*positional)
+
+def _sibling_call(mod_name: str, fn_name: str, pool: dict, positional=()):
+    mod = _sibling(mod_name)
+    fn = getattr(mod, fn_name, None) if mod is not None else None
+    if fn is None:
+        raise RuntimeError(f"{mod_name}.{fn_name} unavailable in this build")
+    result = _call(fn, pool, positional)
+    if inspect.isawaitable(result):
+        import asyncio
+        result = asyncio.run(result)
+    return _jsonable(result)
 
 def _jsonable(obj):
     if obj is None or isinstance(obj, (str, int, float, bool)):
@@ -291,6 +370,10 @@ def _new_job(args: dict, scope: dict, store) -> dict:
            "udp": bool(args.get("udp")),
            "service_detection": bool(args.get("service_detection", True)),
            "os_guess": bool(args.get("os_guess")),
+           "scan_type": args.get("scan_type") or "connect",
+           "script": args.get("script"),
+           "version_intensity": args.get("version_intensity"),
+           "traceroute": bool(args.get("traceroute")),
            "timeout": float(args.get("timeout") or 1.0),
            "authorized": bool(args.get("authorized")), "result": None, "error": None}
     with _LOCK:
@@ -344,6 +427,13 @@ def _run_scan(job: dict):
                         "timeout": job.get("timeout")},
                        (job["targets"], job["ports"]))
         return _jsonable(result)
+    if job.get("engine") == "raw" or job.get("scan_type") not in (None, "connect"):
+        result = _sibling_call("raw_engine", "raw_scan",
+            {"targets": job["targets"], "target": job["targets"][0],
+             "ports": job["ports"], "scan_type": job.get("scan_type"),
+             "timeout": job.get("timeout")},
+            (job["targets"], job["ports"], job.get("scan_type")))
+        return _attach_extras(job, result)
     scanner = _sibling("scanner")
     if scanner is None or not hasattr(scanner, "scan"):
         raise RuntimeError("native scanner unavailable")
@@ -353,12 +443,34 @@ def _run_scan(job: dict):
             "udp": job.get("udp"), "service_detection": job.get("service_detection"),
             "banner": job.get("service_detection"), "os_guess": job.get("os_guess"),
             "os_detection": job.get("os_guess"), "timeout": job.get("timeout"),
+            "version_intensity": job.get("version_intensity"),
             "authorized": job.get("authorized")}
     result = _call(scanner.scan, pool, (job["targets"], job["ports"]))
     if inspect.isawaitable(result):  # async scanner: run it to completion
         import asyncio
         result = asyncio.run(result)
-    return _jsonable(result)
+    return _attach_extras(job, _jsonable(result))
+
+def _attach_extras(job: dict, result):
+    """Optional script + traceroute phases attached to a scan result."""
+    if isinstance(result, dict):
+        if job.get("script"):
+            try:
+                result["scripts"] = _sibling_call("scripting", "run_scripts",
+                    {"targets": job["targets"], "target": job["targets"][0],
+                     "script": job["script"], "scripts": job["script"],
+                     "ports": job["ports"]},
+                    (job["targets"], job["script"]))
+            except Exception as exc:
+                result["scripts_error"] = str(exc)
+        if job.get("traceroute"):
+            try:
+                result["traceroute"] = _sibling_call("nettools", "traceroute_native",
+                    {"target": job["targets"][0], "host": job["targets"][0]},
+                    (job["targets"][0],))
+            except Exception as exc:
+                result["traceroute_error"] = str(exc)
+    return result
 
 # --------------------------------------------------------------------------- #
 # Tool dispatch
@@ -376,17 +488,21 @@ def _dispatch(name: str, args: dict, store):
     if name == "get_capabilities":
         return {"server": SERVER_NAME, "version": SERVER_VERSION,
                 "mcp_versions": SUPPORTED_VERSIONS, "tools": sorted(_TOOL_NAMES),
-                "engines": ["native", "nmap-adapter"], "nmap": _nmap_available(),
+                "engines": ["native", "raw", "nmap-adapter"], "nmap": _nmap_available(),
+                "scan_types": SCAN_TYPES, "modules": _module_status(),
+                "agent_role": _role(),
+                "auth": {"http": ["bearer", "x-api-key"], "stdio": "local-trust"},
+                "tool_count": len(TOOLS),
                 "limits": {"max_hosts": MAX_HOSTS, "max_ports": MAX_PORTS},
                 "policy": {"public_targets": "authorized=true AND GRIMNET_ALLOW_PUBLIC=1",
                            "shell_tool": False}}
     if name == "get_module_inventory":
         return {"modules": [{**m, **({"nmap": _nmap_available()}
                                       if m["name"] == "nmap-adapter" else {})}
-                            for m in _MODULES]}
+                            for m in _module_status()]}
     if name == "get_module_status":
         wanted = args.get("module")
-        mods = [m for m in _MODULES if not wanted or m["name"] == wanted]
+        mods = [m for m in _module_status() if not wanted or m["name"] == wanted]
         if wanted and not mods:
             raise ValueError(f"unknown module: {wanted}")
         return {"modules": mods, "nmap": _nmap_available()}
@@ -488,6 +604,91 @@ def _dispatch(name: str, args: dict, store):
                 pass
         with _LOCK:
             return {"audit": list(_AUDIT[-limit:])}
+    if name == "list_scripts":
+        return {"scripts": _sibling_call("scripting", "list_scripts",
+                {"category": args.get("category")}, ())}
+    if name == "run_scripts":
+        scope = _check_scope(args)
+        return {"scripts": _sibling_call("scripting", "run_scripts",
+                {"targets": scope["targets"], "target": scope["targets"][0],
+                 "script": args["script"], "scripts": args["script"],
+                 "ports": _ports_of(args) if args.get("ports") else None,
+                 "script_args": args.get("script_args")},
+                (scope["targets"], args["script"]))}
+    if name == "identify_service":
+        scope = _check_scope(args)
+        port = int(args.get("port") or (_ports_of(args)[0] if args.get("ports") else 80))
+        return {"service": _sibling_call("fingerprint", "identify_service",
+                {"host": scope["targets"][0], "target": scope["targets"][0],
+                 "port": port, "version_intensity": args.get("version_intensity"),
+                 "intensity": args.get("version_intensity")},
+                (scope["targets"][0], port))}
+    if name == "os_fingerprint":
+        scope = _check_scope(args)
+        return {"os": _sibling_call("fingerprint", "os_fingerprint",
+                {"host": scope["targets"][0], "target": scope["targets"][0]},
+                (scope["targets"][0],))}
+    if name == "nping":
+        scope = _check_scope(args)
+        return {"nping": _sibling_call("nettools", "nping",
+                {"target": scope["targets"][0], "host": scope["targets"][0],
+                 "port": args.get("port"),
+                 "count": max(1, min(int(args.get("count") or 4), 20)),
+                 "protocol": args.get("protocol") or "tcp"},
+                (scope["targets"][0],))}
+    if name == "traceroute":
+        scope = _check_scope(args)
+        return {"traceroute": _sibling_call("nettools", "traceroute_native",
+                {"target": scope["targets"][0], "host": scope["targets"][0],
+                 "max_hops": max(1, min(int(args.get("max_hops") or 30), 64))},
+                (scope["targets"][0],))}
+    if name == "ncat_connect":
+        scope = _check_scope(args)
+        data = str(args.get("data") or "")
+        if len(data) > 4096:
+            raise ValueError("ncat data bounded to 4096 chars")
+        return {"ncat": _sibling_call("nettools", "ncat_connect",
+                {"host": scope["targets"][0], "target": scope["targets"][0],
+                 "port": int(args["port"]), "data": data,
+                 "protocol": args.get("protocol") or "tcp",
+                 "timeout": min(float(args.get("timeout") or 5.0), 30.0)},
+                (scope["targets"][0], int(args["port"])))}
+    if name == "list_interfaces":
+        return {"interfaces": _sibling_call("nettools", "interfaces", {}, ())}
+    if name == "list_routes":
+        return {"routes": _sibling_call("nettools", "routes", {}, ())}
+    if name == "reverse_dns":
+        targets = _targets_of(args)
+        if not targets:
+            raise ValueError("no target supplied")
+        return {"reverse_dns": _sibling_call("nettools", "reverse_dns",
+                {"ip": targets[0], "host": targets[0], "target": targets[0]},
+                (targets[0],))}
+    if name == "raw_scan":
+        scope = _check_scope(args)
+        try:
+            return {"result": _sibling_call("raw_engine", "raw_scan",
+                    {"targets": scope["targets"], "target": scope["targets"][0],
+                     "ports": _ports_of(args),
+                     "scan_type": args.get("scan_type") or "syn",
+                     "timeout": min(float(args.get("timeout") or 2.0), 30.0)},
+                    (scope["targets"], _ports_of(args),
+                     args.get("scan_type") or "syn"))}
+        except PermissionError as exc:
+            raise PermissionError(
+                f"raw scan needs privileges (root/CAP_NET_RAW): {exc}") from exc
+    if name == "nmap_scan":
+        scope = _check_scope(args)
+        from .nmap_adapter import run_nmap_full
+        return {"result": run_nmap_full(scope["targets"], args.get("args") or [],
+                timeout=min(float(args.get("timeout") or 600), 1800))}
+    if name == "nmap_ecosystem":
+        from .nmap_adapter import ecosystem
+        return ecosystem()
+    if name == "list_nse_scripts":
+        from .nmap_adapter import list_nse_scripts
+        return list_nse_scripts(args.get("search") or "",
+                                int(args.get("limit") or 100))
     raise ValueError(f"unknown tool: {name}")
 
 # --------------------------------------------------------------------------- #
@@ -534,6 +735,13 @@ def handle_request(req: dict, store=None) -> dict | None:
         if name not in _TOOL_NAMES:
             _audit(store, str(name), args, False, "unknown tool")
             return _error(req_id, -32602, f"unknown tool: {name}")
+        if _role() == "readonly" and name in _READONLY_DENIED:
+            _audit(store, name, args, False, "denied: readonly agent role")
+            return _result(req_id, {
+                "content": [{"type": "text", "text":
+                             "error: agent role 'readonly' cannot run scans, "
+                             "scripts or ncat (GRIMNET_AGENT_ROLE)"}],
+                "isError": True})
         try:
             payload = _dispatch(name, args, store)
         except Exception as exc:
@@ -574,9 +782,11 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765,
     """Single POST /mcp endpoint. Bearer token required; Origin validated
     when present (localhost origins only); 60 req/min/IP rate limit."""
     token = token or os.environ.get("GRIMNET_MCP_TOKEN")
-    if not token:
-        raise ValueError("MCP HTTP requires a bearer token "
-                         "(argument or GRIMNET_MCP_TOKEN env)")
+    api_keys = [k.strip() for k in
+                os.environ.get("GRIMNET_API_KEYS", "").split(",") if k.strip()]
+    if not token and not api_keys:
+        raise ValueError("MCP HTTP requires auth: bearer token "
+                         "(GRIMNET_MCP_TOKEN) or GRIMNET_API_KEYS")
     hits: dict[str, list[float]] = {}
     hits_lock = threading.Lock()
 
@@ -612,8 +822,14 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765,
                 if ohost not in ("localhost", "127.0.0.1", "::1"):
                     return self._send(403, b'{"error":"origin not allowed"}')
             auth = self.headers.get("Authorization", "")
-            if not (auth.startswith("Bearer ")
-                    and hmac.compare_digest(auth[7:], token)):
+            presented = auth[7:] if auth.startswith("Bearer ") else ""
+            api_key = self.headers.get("X-API-Key", "")
+            ok = bool(token and presented
+                      and hmac.compare_digest(presented, token))
+            ok = ok or any(hmac.compare_digest(api_key, k) for k in api_keys if api_key)
+            ok = ok or any(hmac.compare_digest(presented, k)
+                           for k in api_keys if presented)
+            if not ok:
                 return self._send(401, b'{"error":"unauthorized"}')
             now, ip = time.time(), self.client_address[0]
             with hits_lock:
