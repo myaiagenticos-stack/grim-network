@@ -1,0 +1,29 @@
+[package]
+name = "grim-network"
+version = "1.0.0"
+edition = "2021"
+description = "GRIM Network Intelligence Engine — MCP/API control layer over your existing installed Nmap. Full Nmap power for AI agents, nothing reimplemented."
+license = "MIT"
+authors = ["MirzaCyberHub <myaiagenticos-stack@users.noreply.github.com>"]
+repository = "https://github.com/myaiagenticos-stack/grim-network"
+readme = "README.md"
+keywords = ["nmap", "mcp", "network-scanner", "ai-agents", "cybersecurity"]
+categories = ["command-line-utilities", "network-programming"]
+
+[lib]
+name = "grimnet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grimnet"
+path = "src/main.rs"
+
+# Zero external dependencies by design: std-only Rust, single static-ish
+# binary, no supply-chain surface, builds offline.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
