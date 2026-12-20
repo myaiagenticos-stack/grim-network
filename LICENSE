@@ -10,7 +10,8 @@ copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+copies or substantial portions of the Software. Credit to MirzaCyberHub is
+required when redistributing or modifying this project.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -22,8 +23,8 @@ SOFTWARE.
 
 ---
 
-Note: This MIT license covers GRIM Network Intelligence Engine's own code
-only. It does not cover Nmap or any other third-party tool. GRIM Network
-does not bundle or redistribute Nmap; if you install Nmap yourself, it
-remains under its own license (the Nmap Public Source License). See
-docs/architecture/LICENSE_COMPLIANCE.md.
+Note on Nmap: this license covers GRIM Network's own code only. GRIM Network
+does not bundle, redistribute, or download Nmap or any Nmap data files. It
+controls a copy of Nmap that the user has installed themselves, under Nmap's
+own license (Nmap Public Source License, NPSL). GRIM Network is not Nmap and
+is not affiliated with or endorsed by the Nmap Project.
