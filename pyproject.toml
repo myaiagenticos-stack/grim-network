@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grim-network"
+version = "0.1.0"
+description = "GRIM Network Intelligence Engine — hybrid, Linux-first, Nmap-compatible network discovery and security auditing platform (CLI + MCP)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "MirzaCyberHub (Usman Mirza)" }]
+keywords = ["network-scanner", "nmap-compatible", "mcp", "linux", "security-auditing", "grim"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: System :: Networking :: Monitoring",
+]
+dependencies = []
+
+[project.scripts]
+grimnet = "grimnet.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/myaiagenticos-stack"
+
+[tool.setuptools]
+packages = ["grimnet"]
