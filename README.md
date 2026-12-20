@@ -6,9 +6,14 @@
 
 **Offensive Security · Linux Systems · AI Agent Architecture**
 
-by **MirzaCyberHub** — *ENGINEER THE IMPOSSIBLE*
+by **[MirzaCyberHub](https://github.com/myaiagenticos-stack)** — *ENGINEER THE IMPOSSIBLE*
 
 ![Rust](https://img.shields.io/badge/Rust-std--only-orange) ![Deps](https://img.shields.io/badge/dependencies-0-brightgreen) ![License](https://img.shields.io/badge/license-MIT-blue) ![MCP](https://img.shields.io/badge/MCP-agent--ready-purple)
+
+
+[![Release](https://img.shields.io/github/v/release/myaiagenticos-stack/grim-network?color=16A34A&labelColor=07120D)](https://github.com/myaiagenticos-stack/grim-network/releases/latest) [![Stars](https://img.shields.io/github/stars/myaiagenticos-stack/grim-network?color=16A34A&labelColor=07120D)](https://github.com/myaiagenticos-stack/grim-network/stargazers) [![License](https://img.shields.io/github/license/myaiagenticos-stack/grim-network?color=16A34A&labelColor=07120D)](LICENSE) [![CI](https://github.com/myaiagenticos-stack/grim-network/actions/workflows/ci.yml/badge.svg)](https://github.com/myaiagenticos-stack/grim-network/actions/workflows/ci.yml)
+
+![GRIM Network self-test demo](docs/demo.png)
 
 </div>
 
@@ -151,3 +156,8 @@ One command checks the grimnet binary, real installed Nmap, self-test,
 ecosystem/NSE count, a real CLI scan of 127.0.0.1 and a real MCP stdio
 `nmap_scan` call, then writes a PASS/FAIL report to
 `grimnet-live-proof.txt`.
+---
+## 🧬 MirzaCyberHub Ecosystem
+[GRIM](https://github.com/myaiagenticos-stack/grim) · [GRIM Network](https://github.com/myaiagenticos-stack/grim-network) · [Binary Triage](https://github.com/myaiagenticos-stack/binary-triage) · [RouterSploit 2026](https://github.com/myaiagenticos-stack/routersploit-2026) · [GRIM OSINT Hunter](https://github.com/myaiagenticos-stack/grim-osint-hunter) · [👤 Profile](https://github.com/myaiagenticos-stack)
+
+⭐ If this tool helps you, a star helps other researchers find it.
